@@ -1,0 +1,121 @@
+# Render a frame range of a stickman film (SVG + headless Chrome) on parallel GitHub runners.
+# The film and the chunk tools live in the private engine repo (films/<film>, tools/stick); this repo is public.
+#
+#   plan    splits frames first..last into N chunks
+#   render  one runner per chunk: tools/stick/render-chunk.sh -> chunk.mp4 (silent), encrypted like render.yml
+#
+# Chunks are joined and decrypted locally. Triggered only by hand.
+name: Stick render
+
+on:
+  workflow_dispatch:
+    inputs:
+      film:
+        description: Film folder under films/ in the private engine
+        required: true
+      ref:
+        description: Engine branch or commit
+        required: true
+      first:
+        description: First frame
+        default: '0'
+      last:
+        description: Last frame (inclusive)
+        required: true
+      chunks:
+        description: Parallel machines (1-20)
+        default: '10'
+      workers:
+        description: Chrome workers per machine (4-core runners)
+        default: '4'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stick
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      chunks: ${{ steps.plan.outputs.chunks }}
+    steps:
+      - id: plan
+        env:
+          A: ${{ inputs.first }}
+          B: ${{ inputs.last }}
+          N: ${{ inputs.chunks }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          a, b, n = int(os.environ["A"]), int(os.environ["B"]), int(os.environ["N"])
+          n = max(1, min(20, n, b + 1 - a))
+          cuts = [a + round(i * (b + 1 - a) / n) for i in range(n + 1)]
+          chunks = [{"i": i, "a": cuts[i], "b": cuts[i + 1] - 1} for i in range(n)]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"chunks={json.dumps(chunks)}\n")
+          print(f"{b + 1 - a} frames in {n} chunks")
+          EOF
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJSON(needs.plan.outputs.chunks) }}
+    steps:
+      - name: Hide the film name in logs
+        run: echo "::add-mask::$(jq -r '.inputs.film // empty' "$GITHUB_EVENT_PATH")"
+      - uses: actions/checkout@v5
+        with:
+          repository: aloklondhe-ux/studio-engine
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.STUDIO_ENGINE_KEY }}
+          sparse-checkout: |
+            films/${{ inputs.film }}
+            tools/stick
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Fonts, ffmpeg and Chrome
+        run: |
+          need=""; for p in ffmpeg bc fc-cache; do command -v $p >/dev/null || need=1; done
+          [ -n "$need" ] && { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg bc fontconfig >/dev/null; }
+          dpkg -s fonts-liberation >/dev/null 2>&1 || sudo apt-get install -y -qq fonts-liberation >/dev/null
+          sudo mkdir -p /usr/local/share/fonts/film
+          sudo cp tools/stick/fonts/*.ttf /usr/local/share/fonts/film/
+          sudo cp tools/stick/fonts/99-film-fonts.conf /etc/fonts/conf.d/
+          sudo fc-cache -f >/dev/null && fc-match Georgia && fc-match Arial
+          if ! command -v google-chrome >/dev/null; then
+            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y -qq ./google-chrome-stable_current_amd64.deb >/dev/null
+          fi
+          echo "cpus: $(nproc)"; google-chrome --version; ffmpeg -version | head -1
+      - name: Render chunk ${{ matrix.chunk.i }}
+        env:
+          A: ${{ matrix.chunk.a }}
+          B: ${{ matrix.chunk.b }}
+          W: ${{ inputs.workers }}
+          FILM: films/${{ inputs.film }}/film
+        run: |
+          export CHROME=$(command -v google-chrome) CHROME_FLAGS="--no-sandbox --disable-dev-shm-usage"
+          start=$(date +%s)
+          bash tools/stick/render-chunk.sh "$PWD/$FILM" "$A" "$B" "$W" "$RUNNER_TEMP/chunk.mp4" | tee out.txt
+          test -s "$RUNNER_TEMP/chunk.mp4"
+          echo "Chunk ${{ matrix.chunk.i }}: $(grep '^TIMING' out.txt) step_s=$(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+        run: |
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -in "$RUNNER_TEMP/chunk.mp4" -out "stick-$(printf %05d ${{ matrix.chunk.a }}).enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stick-chunk-${{ matrix.chunk.i }}
+          path: stick-*.enc
+          retention-days: 1
