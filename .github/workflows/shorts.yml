@@ -1,0 +1,272 @@
+# Vertical Shorts cut from a finished stickman film: render, mix, measure and post them, all on GitHub.
+# The film, the Shorts and the tools live in the private engine repo (films/<film>/shorts/<x>, tools/stick); this repo is
+# public, so logs print only numbers and OK/FAIL, and every file leaves the runner encrypted (same key as stick.yml).
+#
+#   preview  wide film frames with a 240 px grid + the Short's frames at each shot's start and end (to set pans)
+#   render   full 1080x1920 render, sound cut from the film's mix, gain to -14 LUFS, captions, thumbnail, look sheet
+#   check    signs in and checks each Short's package against YouTube's limits (changes nothing)
+#   publish  uploads each rendered Short PRIVATE and schedules it for its time (stays private until then)
+#
+# check and publish need run_id (a render run) and run in the protected "youtube" environment. Triggered only by hand.
+name: Shorts
+
+on:
+  workflow_dispatch:
+    inputs:
+      film:
+        description: Film folder under films/ in the private engine
+        required: true
+      ref:
+        description: Engine branch or commit
+        required: true
+      shorts:
+        description: Short folders under the film's shorts/, comma separated
+        default: 'a,b,c'
+      mode:
+        description: What to do
+        required: true
+        type: choice
+        options: [preview, render, check, publish]
+      run_id:
+        description: Render run to post from (check, publish)
+        default: ''
+      times:
+        description: 'Publish times in UTC, e.g. a=2026-12-27T14:00:00Z,b=2026-12-27T17:00:00Z (publish)'
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: shorts-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.p.outputs.list }}
+    steps:
+      - id: p
+        env:
+          S: ${{ inputs.shorts }}
+          T: ${{ inputs.times }}
+          M: ${{ inputs.mode }}
+          R: ${{ inputs.run_id }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, sys
+          ks = [k.strip() for k in os.environ["S"].split(",") if k.strip()]
+          ts = dict(x.strip().split("=", 1) for x in os.environ["T"].split(",") if "=" in x)
+          bad = [k for k in ks if not re.fullmatch(r"[a-z0-9]{1,8}", k)]
+          if bad or not ks: sys.exit("short names must be 1-8 lowercase letters or digits")
+          m = os.environ["M"]
+          if m in ("check", "publish") and not re.fullmatch(r"\d+", os.environ["R"]): sys.exit("check and publish need run_id")
+          if m == "publish":
+              miss = [k for k in ks if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", ts.get(k, ""))]
+              if miss: sys.exit("publish needs a UTC time for every short: " + ",".join(miss))
+          lst = [{"k": k, "at": ts.get(k, "")} for k in ks]
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"list={json.dumps(lst)}\n")
+          print(m, len(lst), "shorts")
+          EOF
+
+  short:
+    if: inputs.mode == 'preview' || inputs.mode == 'render'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        s: ${{ fromJSON(needs.plan.outputs.list) }}
+    env:
+      K: ${{ matrix.s.k }}
+      F: films/${{ inputs.film }}
+      SAFE: '^(frame [0-9]+:|[0-9]+ of [0-9]+ frames|NOT COMPLETE|this Chrome)'
+    steps:
+      - name: Hide the film name in logs
+        run: echo "::add-mask::$(jq -r '.inputs.film // empty' "$GITHUB_EVENT_PATH")"
+      - uses: actions/checkout@v5
+        with:
+          repository: aloklondhe-ux/studio-engine
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.STUDIO_ENGINE_KEY }}
+          sparse-checkout: |
+            films/${{ inputs.film }}
+            tools/stick
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Fonts (the film's own Arial, Arial Black, Georgia), ffmpeg and Chrome
+        run: |
+          echo ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true | sudo debconf-set-selections
+          sudo apt-get update -qq >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ttf-mscorefonts-installer ffmpeg fontconfig fonts-liberation >/dev/null
+          sudo fc-cache -f >/dev/null
+          for f in "Arial Black" Arial Georgia; do m=$(fc-match -f '%{family[0]}' "$f"); echo "$f -> $m"; [ "$m" = "$f" ] || exit 1; done
+          if ! command -v google-chrome >/dev/null; then
+            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y -qq ./google-chrome-stable_current_amd64.deb >/dev/null
+          fi
+          echo "cpus: $(nproc)"; google-chrome --version; ffmpeg -version | head -1
+          echo "CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          echo "CHROME_FLAGS=--no-sandbox --disable-dev-shm-usage" >> "$GITHUB_ENV"
+          echo "LAB=/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" >> "$GITHUB_ENV"
+      - name: Read the Short's frame range
+        run: |
+          node -e '
+            const fs = require("fs"), vm = require("vm"), c = { window: {} };
+            vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), c);
+            const s = c.window.SHORT, n = s.to - s.from, th = s.thumb ?? (s.from + (n >> 1));
+            if (!(n > 0 && th >= s.from && th < s.to)) { console.log("bad from/to/thumb"); process.exit(1); }
+            fs.appendFileSync(process.env.GITHUB_ENV, `FROM=${s.from}\nTO=${s.to}\nN=${n}\nTHUMB=${th - s.from}\n`);
+            console.log(`${n} frames, ${(n / 24).toFixed(2)} s`);
+          ' "$F/shorts/$K/config.js"
+
+      - name: Preview sheets
+        if: inputs.mode == 'preview'
+        run: |
+          set -euo pipefail
+          R=$RUNNER_TEMP; mkdir -p $R/w $R/t $R/lw $R/lt $R/look
+          run() { local size=$1; shift; FRAME_SIZE=$size node tools/stick/render-frames.mjs "$@" > $R/log.txt 2>&1 || { grep -vE '^[[{]| total [0-9]+$' $R/log.txt | tail -15 | cut -c1-300; exit 1; }; grep -E "$SAFE" $R/log.txt || true; }
+          WIDE=$(awk '{print $2}' "$F/shorts/$K/wide.txt" | paste -sd,)
+          TALL=$(awk -v a=$FROM '{print $2-a}' "$F/shorts/$K/wide.txt" | paste -sd,),$THUMB
+          run 1920x1080 "$PWD/$F/film" $R/w "$WIDE" 4 0.25
+          run 1080x1920 "$PWD/$F/shorts/$K" $R/t "$TALL" 4 0.25
+          i=0
+          while read -r name f; do
+            i=$((i+1)); r=$((f-FROM)); n=$(printf %03d $i)
+            ffmpeg -v error -y -i $R/w/$(printf %05d $f).png -vf "drawgrid=w=60:h=ih:t=1:color=red@0.7,drawtext=fontfile=$LAB:text='$name  $f':x=66:y=4:fontsize=15:fontcolor=yellow:box=1:boxcolor=black@0.7" $R/lw/$n.png
+            ffmpeg -v error -y -i $R/t/$(printf %05d $r).png -vf "drawtext=fontfile=$LAB:text='$name  $r':x=4:y=4:fontsize=15:fontcolor=yellow:box=1:boxcolor=black@0.7" $R/lt/$n.png
+          done < "$F/shorts/$K/wide.txt"
+          rows=$(( (i + 3) / 4 )); trow=$(( (i + 7) / 8 ))
+          ffmpeg -v error -y -framerate 1 -i $R/lw/%03d.png -vf "tile=4x$rows:padding=4" -frames:v 1 $R/look/wide.png
+          ffmpeg -v error -y -framerate 1 -i $R/lt/%03d.png -vf "tile=8x$trow:padding=4" -frames:v 1 $R/look/tall.png
+          ffmpeg -v error -y -i $R/t/$(printf %05d $THUMB).png $R/look/thumb.png
+          echo "$i shot frames each way"
+
+      - name: Render the Short
+        if: inputs.mode == 'render'
+        run: |
+          set -euo pipefail
+          R=$RUNNER_TEMP; mkdir -p $R/fr; t0=$(date +%s)
+          FRAME_SIZE=1080x1920 node tools/stick/render-frames.mjs "$PWD/$F/shorts/$K" $R/fr all 4 1 > $R/log.txt 2>&1 || { grep -vE '^[[{]| total [0-9]+$' $R/log.txt | tail -15 | cut -c1-300; exit 1; }
+          grep -E "$SAFE" $R/log.txt || true
+          got=$(ls $R/fr | wc -l); echo "frames $got of $N in $(( $(date +%s) - t0 )) s"; [ "$got" -eq "$N" ]
+      - name: Sound, encode, measure
+        if: inputs.mode == 'render'
+        run: |
+          set -euo pipefail
+          R=$RUNNER_TEMP; B=$R/bundle/$K; mkdir -p $B/publish $B/output $R/look
+          cp "$F/shorts/$K/video.json" $B/; cp "$F/shorts/$K/publish/youtube-package.md" $B/publish/
+          MP4=$B/output/$(jq -r .film "$F/shorts/$K/video.json")
+          A0=$(echo "scale=6; $FROM/24" | bc); A1=$(echo "scale=6; $TO/24" | bc); FO=$(echo "scale=6; $N/24 - 0.4" | bc)
+          CUT="atrim=start=$A0:end=$A1,asetpts=PTS-STARTPTS,afade=t=in:d=0.03,afade=t=out:st=$FO:d=0.4"
+          meas() { ffmpeg -nostats -hide_banner "$@" -f null - 2>&1 | python3 -c '
+          import re, sys
+          t = sys.stdin.read().split("Summary:")[-1]
+          i = float(re.search(r"I:\s+(-?[\d.]+) LUFS", t)[1]); p = float(re.search(r"Peak:\s+(-?[\d.inf]+) dBFS", t)[1])
+          print(i, p)'; }
+          read I0 P0 < <(meas -i "$F/audio.m4a" -af "$CUT,ebur128=peak=true")
+          G=$(python3 -c "print(round(min(-14 - $I0, -1.5 - $P0), 2))")
+          echo "cut: $I0 LUFS, true peak $P0 dBFS -> gain $G dB"
+          ffmpeg -v error -y -framerate 24 -i $R/fr/%05d.png -i "$F/audio.m4a" \
+            -filter_complex "[0:v]scale=out_color_matrix=bt709:out_range=tv[v];[1:a]$CUT,volume=${G}dB[a]" -map "[v]" -map "[a]" -frames:v $N \
+            -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
+            -c:a aac -b:a 256k -ar 48000 -movflags +faststart "$MP4"
+          read I1 P1 < <(meas -i "$MP4" -af ebur128=peak=true)
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$MP4")
+          VF=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets,width,height -of csv=p=0 "$MP4")
+          echo "finished: $I1 LUFS, true peak $P1 dBFS, $DUR s, video $VF, $(stat -c %s "$MP4") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -c "import sys; i,p=$I1,$P1; sys.exit(0 if abs(i+14)<=1 and p<=-1 else 'loudness outside -14 +-1 LUFS / true peak -1')"
+          ffmpeg -v error -y -i $R/fr/$(printf %05d $THUMB).png -q:v 3 $B/publish/thumbnail-upload.jpg
+          python3 tools/stick/clip-captions.py "$F/captions.srt" $B/publish/captions-en.srt $A0 $A1
+          ffmpeg -v error -y -i "$MP4" -vf "select='not(mod(n\,96))',scale=270:480,tile=8x2:padding=4" -frames:v 1 -fps_mode vfr $R/look/sheet.png
+          ffmpeg -v error -y -i "$MP4" -filter_complex "showwavespic=s=1600x200:split_channels=1" -frames:v 1 $R/look/wave.png
+          cp $B/publish/thumbnail-upload.jpg $B/publish/captions-en.srt $R/look/
+          echo "thumbnail $(stat -c %s $B/publish/thumbnail-upload.jpg) bytes"
+          tar -C $R/bundle -cf $R/short.tar $K
+      - name: Encrypt
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+        run: |
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          R=$RUNNER_TEMP; mkdir -p out
+          tar -C $R -cf $R/look.tar look
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -in $R/look.tar -out out/look-$K.enc
+          if [ -f $R/short.tar ]; then openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -in $R/short.tar -out short-$K.enc; fi
+          ls -l out short-*.enc 2>/dev/null | awk '{print $5}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: look-${{ matrix.s.k }}
+          path: out/look-*.enc
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'render'
+        with:
+          name: short-${{ matrix.s.k }}
+          path: short-*.enc
+          retention-days: 5
+          compression-level: 0
+
+  post:
+    if: inputs.mode == 'check' || inputs.mode == 'publish'
+    needs: plan
+    runs-on: ubuntu-24.04
+    environment: youtube
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        s: ${{ fromJSON(needs.plan.outputs.list) }}
+    env:
+      K: ${{ matrix.s.k }}
+    steps:
+      - name: Hide the film name in logs
+        run: echo "::add-mask::$(jq -r '.inputs.film // empty' "$GITHUB_EVENT_PATH")"
+      - uses: actions/checkout@v5
+        with:
+          repository: aloklondhe-ux/studio-engine
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.STUDIO_ENGINE_KEY }}
+          sparse-checkout: tools/stick
+      - uses: actions/download-artifact@v4
+        with:
+          name: short-${{ matrix.s.k }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: dl
+      - name: Decrypt
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+        run: |
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          mkdir -p $RUNNER_TEMP/s
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:PASS -in dl/short-$K.enc | tar -C $RUNNER_TEMP/s -xf -
+          test -f $RUNNER_TEMP/s/$K/video.json
+      - name: ${{ inputs.mode == 'publish' && 'Upload private and schedule' || 'Check sign-in and package' }}
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          AT: ${{ matrix.s.at }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE" = publish ]; then set -- post "$AT"; else set -- check; fi
+          python3 tools/stick/yt-short.py "$RUNNER_TEMP/s/$K" "$@" "$RUNNER_TEMP/result.json"
+      - name: Encrypt the result
+        if: always()
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+        run: |
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          [ -f $RUNNER_TEMP/result.json ] || echo '{"ok":false,"error":"no result"}' > $RUNNER_TEMP/result.json
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -in $RUNNER_TEMP/result.json -out result-$K.enc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.s.k }}
+          path: result-*.enc
+          retention-days: 14
