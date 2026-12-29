@@ -1,0 +1,150 @@
+# Render a saved, self-contained animated Blender scene in parallel on GitHub runners.
+#   render  one runner per job; job i renders frames i+1, i+1+jobs, ... so slow parts of the shot are shared out
+#   join    checks every frame is there and makes one MP4
+# The scene lives in the private engine repo; this repo is public, so Blender's output goes to a log file, only the
+# timing lines are printed, and frames, logs and video are uploaded encrypted (same passphrase rule as render.yml).
+# Triggered only by hand.
+name: Blender animation
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Engine branch or commit
+        required: true
+      scene:
+        description: Scene path in the engine, without the .part-* suffix
+        required: true
+      frames:
+        description: Number of frames, starting at 1
+        required: true
+      jobs:
+        description: Parallel machines (1-20)
+        default: '15'
+      fps:
+        description: Frames per second of the video
+        default: '24'
+      samples:
+        description: Render samples
+        default: '64'
+
+permissions:
+  contents: read
+
+env:
+  BLENDER: blender-5.2.4-linux-x64
+  SHA256: 2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      index: ${{ steps.plan.outputs.index }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - id: plan
+        env:
+          FRAMES: ${{ inputs.frames }}
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          n=$(( JOBS > 20 ? 20 : JOBS )); n=$(( n > FRAMES ? FRAMES : n )); n=$(( n < 1 ? 1 : n ))
+          echo "jobs=$n" >> "$GITHUB_OUTPUT"
+          echo "index=$(seq 0 $(( n - 1 )) | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.index) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: aloklondhe-ux/studio-engine
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.STUDIO_ENGINE_KEY }}
+          path: engine
+          sparse-checkout: blend-test
+      - name: Join the scene parts
+        env:
+          SCENE: ${{ inputs.scene }}
+        run: |
+          cat "engine/$SCENE".part-* > "$RUNNER_TEMP/scene.blend"
+          echo "$(cat "engine/$SCENE.sha256")  $RUNNER_TEMP/scene.blend" | sha256sum -c -
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.BLENDER }}.tar.xz
+          key: ${{ env.BLENDER }}
+      - name: Blender and libraries
+        run: |
+          [ -f "$BLENDER.tar.xz" ] || curl -fsSLO "https://download.blender.org/release/Blender5.2/$BLENDER.tar.xz"
+          echo "$SHA256  $BLENDER.tar.xz" | sha256sum -c -
+          tar -xf "$BLENDER.tar.xz" -C "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon0 libsm6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libgl1-mesa-dri >/dev/null
+      - name: Render frames
+        env:
+          FIRST: ${{ matrix.index }}
+          STEP: ${{ needs.plan.outputs.jobs }}
+          FRAMES: ${{ inputs.frames }}
+          SAMPLES: ${{ inputs.samples }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"; start=$(date +%s); rc=0
+          log="$RUNNER_TEMP/out/job-$FIRST.log"
+          "$RUNNER_TEMP/$BLENDER/blender" -b --factory-startup "$RUNNER_TEMP/scene.blend" --python-exit-code 1 \
+            --python blender-test/render_frames.py -- "$RUNNER_TEMP/out" "$(( FIRST + 1 ))" "$STEP" "$FRAMES" "$SAMPLES" > "$log" 2>&1 || rc=$?
+          grep '^TIMING' "$log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo "step_seconds=$(( $(date +%s) - start )) exit=$rc"; exit $rc
+      - name: Encrypt
+        if: always()
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+        run: |
+          [ -d "$RUNNER_TEMP/out" ] || exit 0
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          tar -C "$RUNNER_TEMP/out" -cf - . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -out "frames-${{ matrix.index }}.tar.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frames-${{ matrix.index }}
+          path: frames-*.tar.enc
+          retention-days: 1
+          if-no-files-found: ignore
+
+  join:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: parts
+      - name: Make the video
+        env:
+          KEY: ${{ secrets.STUDIO_ENGINE_KEY }}
+          FRAMES: ${{ inputs.frames }}
+          FPS: ${{ inputs.fps }}
+        run: |
+          PASS=$(printf '%s' "$KEY" | tr -d '\r\n ' | sha256sum | cut -d' ' -f1); echo "::add-mask::$PASS"; export PASS
+          mkdir -p "$RUNNER_TEMP/frames"
+          for f in parts/*.tar.enc; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:PASS -in "$f" | tar -C "$RUNNER_TEMP/frames" -xf -
+          done
+          got=$(ls "$RUNNER_TEMP/frames"/f*.png | wc -l)
+          echo "frames: $got of $FRAMES"; [ "$got" -eq "$FRAMES" ]
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null)
+          ffmpeg -y -v error -framerate "$FPS" -i "$RUNNER_TEMP/frames/f%04d.png" -c:v libx264 -crf 16 -preset slow \
+            -pix_fmt yuv420p -movflags +faststart "$RUNNER_TEMP/anim.mp4"
+          d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RUNNER_TEMP/anim.mp4")
+          echo "video: ${d}s at ${FPS} fps" | tee -a "$GITHUB_STEP_SUMMARY"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PASS -in "$RUNNER_TEMP/anim.mp4" -out anim.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: anim.enc
+          retention-days: 1
