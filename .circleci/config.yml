@@ -1,0 +1,171 @@
+version: 2.1
+
+# CircleCI version of .github/workflows/render.yml, stick.yml and shorts.yml.
+# Nothing runs on a push: every workflow needs `kind` and `job`, which you give when you trigger a pipeline.
+# `job` holds the run's inputs (film name, range, times), encrypted with the engine key, because this repo is
+# public and pipeline parameters can be read by anyone who can see the project.
+#
+# Project environment variable:  STUDIO_ENGINE_KEY_B64  (base64 -w0 of the engine deploy key file)
+# Context "youtube" (check and publish only):  YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN
+
+parameters:
+  kind:
+    type: enum
+    enum: ["none", "render", "stick", "shorts-preview", "shorts-render", "shorts-check", "shorts-publish"]
+    default: "none"
+  nodes:
+    type: integer # containers to split the work over: chunks for render/stick, one per Short for shorts
+    default: 1
+  job:
+    type: string
+    default: ""
+
+commands:
+  setup:
+    steps:
+      - checkout
+      - run:
+          name: System tools
+          command: bash .circleci/studio.sh tools
+      - run:
+          name: Private engine
+          command: bash .circleci/studio.sh engine
+
+jobs:
+  node:
+    parameters:
+      nodes:
+        type: integer
+    docker:
+      - image: cimg/base:current-24.04
+    resource_class: large
+    parallelism: << parameters.nodes >>
+    environment:
+      STUDIO_KIND: "<< pipeline.parameters.kind >>"
+      STUDIO_NODES: "<< parameters.nodes >>"
+      STUDIO_JOB: "<< pipeline.parameters.job >>"
+    steps:
+      - setup
+      - run:
+          name: Is there work for this container
+          command: bash .circleci/studio.sh plan
+      - run:
+          name: Node, Chrome and fonts
+          command: bash .circleci/studio.sh runtime
+      - run:
+          name: Render
+          command: bash .circleci/studio.sh work
+          no_output_timeout: 55m
+      - when:
+          condition:
+            equal: ["render", << pipeline.parameters.kind >>]
+          steps:
+            - persist_to_workspace:
+                root: /tmp/studio
+                paths:
+                  - ws
+      - when:
+          condition:
+            equal: ["shorts-render", << pipeline.parameters.kind >>]
+          steps:
+            - save_cache:
+                key: short-v1-{{ checksum "/tmp/studio/slot" }}
+                paths:
+                  - /tmp/shortcache
+      - store_artifacts:
+          path: /tmp/studio/out
+          destination: out
+
+  join:
+    parameters:
+      nodes:
+        type: integer
+    docker:
+      - image: cimg/base:current-24.04
+    resource_class: large
+    environment:
+      STUDIO_KIND: "<< pipeline.parameters.kind >>"
+      STUDIO_NODES: "<< parameters.nodes >>"
+      STUDIO_JOB: "<< pipeline.parameters.job >>"
+    steps:
+      - setup
+      - attach_workspace:
+          at: /tmp/studio
+      - run:
+          name: Join and mix
+          command: bash .circleci/studio.sh join
+          no_output_timeout: 30m
+      - store_artifacts:
+          path: /tmp/studio/out
+          destination: out
+
+  post:
+    docker:
+      - image: cimg/base:current-24.04
+    resource_class: small
+    environment:
+      STUDIO_KIND: "<< pipeline.parameters.kind >>"
+      STUDIO_NODES: "1"
+      STUDIO_JOB: "<< pipeline.parameters.job >>"
+    steps:
+      - setup
+      - run:
+          name: Which render to use
+          command: bash .circleci/studio.sh slots
+      # one restore per container of the render job; a render covers at most 6 Shorts
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/0" }}
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/1" }}
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/2" }}
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/3" }}
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/4" }}
+      - restore_cache:
+          key: short-v1-{{ checksum "/tmp/studio/slots/5" }}
+      - run:
+          name: Check or publish
+          command: bash .circleci/studio.sh work
+          no_output_timeout: 55m
+      - store_artifacts:
+          path: /tmp/studio/out
+          destination: out
+          when: always
+
+workflows:
+  render:
+    when:
+      and:
+        - equal: ["render", << pipeline.parameters.kind >>]
+        - << pipeline.parameters.job >>
+    jobs:
+      - node:
+          nodes: << pipeline.parameters.nodes >>
+      - join:
+          nodes: << pipeline.parameters.nodes >>
+          requires: [node]
+
+  stick-or-shorts:
+    when:
+      and:
+        - or:
+            - equal: ["stick", << pipeline.parameters.kind >>]
+            - equal: ["shorts-preview", << pipeline.parameters.kind >>]
+            - equal: ["shorts-render", << pipeline.parameters.kind >>]
+        - << pipeline.parameters.job >>
+    jobs:
+      - node:
+          nodes: << pipeline.parameters.nodes >>
+
+  youtube:
+    when:
+      and:
+        - or:
+            - equal: ["shorts-check", << pipeline.parameters.kind >>]
+            - equal: ["shorts-publish", << pipeline.parameters.kind >>]
+        - << pipeline.parameters.job >>
+    jobs:
+      - post:
+          context: youtube
