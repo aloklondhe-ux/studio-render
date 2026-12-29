@@ -1,0 +1,59 @@
+# Speed test: can Blender run on a GitHub runner, and how fast is it?
+# Downloads the official Linux build (kept in the Actions cache), checks its SHA-256 and renders a
+# synthetic scene (blender-test/bench.py) at 1080p. Nothing private is used. Triggered only by hand.
+name: Blender test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLENDER: blender-5.2.4-linux-x64
+  SHA256: 2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.BLENDER }}.tar.xz
+          key: ${{ env.BLENDER }}
+      - name: Download Blender
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: curl -fsSL --retry 3 -o "$BLENDER.tar.xz" "https://download.blender.org/release/Blender5.2/$BLENDER.tar.xz"
+      - name: Verify and unpack
+        run: |
+          echo "$SHA256  $BLENDER.tar.xz" | sha256sum -c -
+          start=$(date +%s)
+          tar -xf "$BLENDER.tar.xz" -C "$RUNNER_TEMP"
+          echo "BENCH unpack: $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: System libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon0 libsm6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libgl1-mesa-dri >/dev/null
+          echo "cpus: $(nproc)"; free -g | sed -n 2p
+          "$RUNNER_TEMP/$BLENDER/blender" --version | head -1
+      - name: Render with Cycles (CPU)
+        run: |
+          "$RUNNER_TEMP/$BLENDER/blender" -b --factory-startup --python-exit-code 1 --python blender-test/bench.py -- "$RUNNER_TEMP/out" cycles | tee cycles.log
+          grep '^BENCH' cycles.log | tee -a "$GITHUB_STEP_SUMMARY"
+          test -s "$RUNNER_TEMP/out/cycles_cpu.png"
+      - name: Render with EEVEE (no graphics card, may fail)
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          "$RUNNER_TEMP/$BLENDER/blender" -b --factory-startup --python-exit-code 1 --python blender-test/bench.py -- "$RUNNER_TEMP/out" eevee | tee eevee.log
+          grep '^BENCH' eevee.log | tee -a "$GITHUB_STEP_SUMMARY"
+          test -s "$RUNNER_TEMP/out/eevee_warm.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-test-renders
+          path: ${{ runner.temp }}/out/*.png
+          retention-days: 3
